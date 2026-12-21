@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -16,6 +17,7 @@ import (
 	"github.com/osbuild/image-builder/pkg/customizations/fsnode"
 	"github.com/osbuild/image-builder/pkg/customizations/subscription"
 	"github.com/osbuild/image-builder/pkg/customizations/users"
+	"github.com/osbuild/image-builder/pkg/disk"
 	"github.com/osbuild/image-builder/pkg/manifest"
 	"github.com/osbuild/image-builder/pkg/osbuild"
 	"github.com/osbuild/image-builder/pkg/platform"
@@ -674,6 +676,140 @@ func TestRawBootcImageSerializeMountpointSELinuxLabelingNoBoot(t *testing.T) {
 
 	rootSELinuxOpts := preInstallSELinuxStages[0].Options.(*osbuild.SELinuxStageOptions)
 	assert.Equal(t, "mount://-/", rootSELinuxOpts.Target)
+}
+
+func makeFakeRawBootcPipelineWithPT(t *testing.T, pt *disk.PartitionTable) *manifest.RawBootcImage {
+	t.Helper()
+	mani := manifest.New()
+	r := &runner.Linux{}
+	pf := &platform.Data{
+		Arch:       arch.ARCH_X86_64,
+		UEFIVendor: "test",
+	}
+	build := manifest.NewBuildFromContainer(&mani, r, nil, nil)
+	rawBootcPipeline := manifest.NewRawBootcImage(build, nil, pf)
+	rawBootcPipeline.PartitionTable = pt
+	err := rawBootcPipeline.SerializeStart(manifest.Inputs{Containers: []container.Spec{{Source: "foo"}}})
+	require.NoError(t, err)
+	rawBootcPipeline.OSCustomizations.SELinux = "targeted"
+	return rawBootcPipeline
+}
+
+// findPostInstallMountStages returns the stages of the given type after the
+// bootc install stage that operate on a mount:// location
+func findPostInstallMountStages(stageType string, stages []*osbuild.Stage) []*osbuild.Stage {
+	var found []*osbuild.Stage
+	installed := false
+	for _, s := range stages {
+		if s.Type == "org.osbuild.bootc.install-to-filesystem" {
+			installed = true
+			continue
+		}
+		if !installed || s.Type != stageType {
+			continue
+		}
+		switch opts := s.Options.(type) {
+		case *osbuild.SELinuxStageOptions:
+			if strings.HasPrefix(opts.Target, "mount://") {
+				found = append(found, s)
+			}
+		case *osbuild.MkdirStageOptions:
+			if len(opts.Paths) > 0 && strings.HasPrefix(opts.Paths[0].Path, "mount://") {
+				found = append(found, s)
+			}
+		}
+	}
+	return found
+}
+
+func mountTargets(mounts []osbuild.Mount) []string {
+	targets := make([]string, 0, len(mounts))
+	for _, mnt := range mounts {
+		targets = append(targets, mnt.Target)
+	}
+	return targets
+}
+
+func TestRawBootcImageSerializeExtraMountpointSELinuxLabeling(t *testing.T) {
+	// Mount points beyond /, /boot and /boot/efi (here btrfs subvolumes for
+	// /var and /var/home) get their filesystem labeled after bootc install,
+	// against the full path: nothing extra happens before it, where a mount
+	// point on the root filesystem would fail bootc's empty root check.
+	rawBootcPipeline := makeFakeRawBootcPipelineWithPT(t,
+		testdisk.MakeFakeBtrfsPartitionTable("/boot/efi", "/boot", "/", "/var", "/var/home"))
+
+	pipeline, err := rawBootcPipeline.Serialize()
+	require.NoError(t, err)
+
+	// Pre-install labeling is unchanged: / and /boot only
+	assert.Equal(t, 2, len(findPreInstallStages("org.osbuild.mkdir", pipeline.Stages)))
+	assert.Equal(t, 2, len(findPreInstallStages("org.osbuild.selinux", pipeline.Stages)))
+
+	// /var/home is created on the /var subvolume, so labeling /var labels it
+	mkdirStages := findPostInstallMountStages("org.osbuild.mkdir", pipeline.Stages)
+	require.Equal(t, 1, len(mkdirStages))
+	mkdirOpts := mkdirStages[0].Options.(*osbuild.MkdirStageOptions)
+	require.Equal(t, 1, len(mkdirOpts.Paths))
+	assert.Equal(t, "mount://var/home", mkdirOpts.Paths[0].Path)
+	assert.False(t, mkdirOpts.Paths[0].Parents)
+	assert.True(t, mkdirOpts.Paths[0].ExistOk)
+	assert.Equal(t, []string{"/", "/var"}, mountTargets(mkdirStages[0].Mounts))
+
+	selinuxStages := findPostInstallMountStages("org.osbuild.selinux", pipeline.Stages)
+	require.Equal(t, 2, len(selinuxStages))
+	var targets []string
+	for _, s := range selinuxStages {
+		opts := s.Options.(*osbuild.SELinuxStageOptions)
+		assert.Contains(t, opts.FileContexts, "input://tree/etc/selinux/targeted/contexts/files/file_contexts")
+		assert.NotNil(t, s.Inputs)
+		targets = append(targets, opts.Target)
+	}
+	assert.Equal(t, []string{"mount://-/var/", "mount://-/var/home/"}, targets)
+	// /var is labeled without /var/home mounted, so the mount point directory
+	// gets labeled too; /boot is not needed for either
+	assert.Equal(t, []string{"/", "/var"}, mountTargets(selinuxStages[0].Mounts))
+	assert.Equal(t, []string{"/", "/var", "/var/home"}, mountTargets(selinuxStages[1].Mounts))
+}
+
+func TestRawBootcImageSerializeExtraMountpointSELinuxLabelingNested(t *testing.T) {
+	// A mount point whose parent directories do not exist yet on its parent
+	// filesystem is created with its parents.
+	rawBootcPipeline := makeFakeRawBootcPipelineWithPT(t,
+		testdisk.MakeFakeBtrfsPartitionTable("/boot/efi", "/boot", "/", "/var", "/var/lib/containers"))
+
+	pipeline, err := rawBootcPipeline.Serialize()
+	require.NoError(t, err)
+
+	mkdirStages := findPostInstallMountStages("org.osbuild.mkdir", pipeline.Stages)
+	require.Equal(t, 1, len(mkdirStages))
+	mkdirOpts := mkdirStages[0].Options.(*osbuild.MkdirStageOptions)
+	assert.Equal(t, "mount://var/lib/containers", mkdirOpts.Paths[0].Path)
+	assert.True(t, mkdirOpts.Paths[0].Parents)
+
+	selinuxStages := findPostInstallMountStages("org.osbuild.selinux", pipeline.Stages)
+	require.Equal(t, 2, len(selinuxStages))
+	opts := selinuxStages[1].Options.(*osbuild.SELinuxStageOptions)
+	assert.Equal(t, "mount://-/var/lib/containers/", opts.Target)
+	assert.Equal(t, []string{"/", "/var", "/var/lib/containers"}, mountTargets(selinuxStages[1].Mounts))
+}
+
+func TestRawBootcImageSerializeExtraMountpointSELinuxLabelingNone(t *testing.T) {
+	// The default layout (/, /boot, /boot/efi) and SELinux-less images get
+	// no extra labeling
+	for _, selinux := range []string{"targeted", ""} {
+		rawBootcPipeline := makeFakeRawBootcPipeline()
+		rawBootcPipeline.OSCustomizations.SELinux = selinux
+		pipeline, err := rawBootcPipeline.Serialize()
+		require.NoError(t, err)
+		assert.Empty(t, findPostInstallMountStages("org.osbuild.mkdir", pipeline.Stages))
+		assert.Empty(t, findPostInstallMountStages("org.osbuild.selinux", pipeline.Stages))
+	}
+	rawBootcPipeline := makeFakeRawBootcPipelineWithPT(t,
+		testdisk.MakeFakeBtrfsPartitionTable("/boot/efi", "/boot", "/", "/var", "/var/home"))
+	rawBootcPipeline.OSCustomizations.SELinux = ""
+	pipeline, err := rawBootcPipeline.Serialize()
+	require.NoError(t, err)
+	assert.Empty(t, findPostInstallMountStages("org.osbuild.selinux", pipeline.Stages))
 }
 
 func TestRawBootcPXE(t *testing.T) {

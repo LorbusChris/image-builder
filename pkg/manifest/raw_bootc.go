@@ -1,9 +1,12 @@
 package manifest
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/osbuild/image-builder/internal/common"
@@ -214,6 +217,18 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 		return osbuild.Pipeline{}, err
 	}
 	pipeline.AddStage(st)
+
+	// bootc install writes the root and boot filesystems only; label the
+	// roots of any other filesystems in the partition table too.
+	if p.OSCustomizations.SELinux != "" {
+		selinuxStages, err := p.genExtraMountpointSELinuxStages()
+		if err != nil {
+			return osbuild.Pipeline{}, err
+		}
+		for _, stage := range selinuxStages {
+			pipeline.AddStage(stage)
+		}
+	}
 
 	for _, stage := range osbuild.GenImageFinishStages(pt, p.filename) {
 		pipeline.AddStage(stage)
@@ -567,6 +582,108 @@ func (p *RawBootcImage) genFileStagesAndRecordInlineData(files []*fsnode.File) (
 	}
 
 	return osbuild.GenFileNodesStages(files), nil
+}
+
+// genExtraMountpointSELinuxStages labels the filesystems of every mount
+// point other than /, /boot and /boot/efi (a separate /var, btrfs subvolumes
+// for /var or /var/home, ...). bootc install does not write to them, so their
+// roots would stay unlabeled (unlabeled_t), and confined services that touch
+// them before systemd-tmpfiles relabels them at boot are denied.
+//
+// This runs after bootc install, from the physical root: before it, a mount
+// point directory on the root filesystem (the ostree sysroot) fails bootc's
+// check that the root filesystem holds only mount points. Each filesystem is
+// labeled against its full path, with the root filesystem and its parents
+// mounted but not the filesystems below it, so that both its root and the
+// mount point directories it carries get labeled; those directories are
+// created first. FAT filesystems have no labels.
+func (p *RawBootcImage) genExtraMountpointSELinuxStages() ([]*osbuild.Stage, error) {
+	devices, allMounts, err := osbuild.GenBootupdDevicesMounts(p.filename, p.PartitionTable, p.platform)
+	if err != nil {
+		return nil, fmt.Errorf("generating devices/mounts for mountpoint SELinux labeling: %w", err)
+	}
+
+	var extraMounts []osbuild.Mount
+	for _, mnt := range allMounts {
+		switch mnt.Target {
+		case "/", "/boot", "/boot/efi":
+		default:
+			extraMounts = append(extraMounts, mnt)
+		}
+	}
+	if len(extraMounts) == 0 {
+		return nil, nil
+	}
+	// Parents before children
+	slices.SortStableFunc(extraMounts, func(a, b osbuild.Mount) int {
+		return cmp.Compare(strings.Count(a.Target, "/"), strings.Count(b.Target, "/"))
+	})
+
+	// mountsFor returns the mounts needed to reach dir: the root filesystem
+	// and those whose target is dir or one of its parents, in the order of
+	// allMounts.
+	mountsFor := func(dir string) []osbuild.Mount {
+		var mounts []osbuild.Mount
+		for _, mnt := range allMounts {
+			if mnt.Target == "/" || mnt.Target == dir || strings.HasPrefix(dir, mnt.Target+"/") {
+				mounts = append(mounts, mnt)
+			}
+		}
+		return mounts
+	}
+
+	stages := make([]*osbuild.Stage, 0, 2*len(extraMounts))
+
+	// Mount point directories on filesystems other than the root one, so the
+	// filesystem below them labels them (the ones on the root filesystem are
+	// left as osbuild creates them: at runtime the deployment provides them)
+	for _, mnt := range extraMounts {
+		parentMounts := mountsFor(filepath.Dir(mnt.Target))
+		parent := parentMounts[0]
+		for _, m := range parentMounts {
+			if len(m.Target) > len(parent.Target) {
+				parent = m
+			}
+		}
+		if parent.Target == "/" {
+			continue
+		}
+		rel := strings.TrimPrefix(strings.TrimPrefix(mnt.Target, parent.Target), "/")
+		mkdirStage := osbuild.NewMkdirStage(&osbuild.MkdirStageOptions{
+			Paths: []osbuild.MkdirStagePath{
+				{
+					Path:    fmt.Sprintf("mount://%s/%s", parent.Name, rel),
+					Mode:    common.ToPtr(os.FileMode(0755)),
+					Parents: strings.Contains(rel, "/"),
+					ExistOk: true,
+				},
+			},
+		})
+		mkdirStage.Devices = devices
+		mkdirStage.Mounts = parentMounts
+		stages = append(stages, mkdirStage)
+	}
+
+	fileContextsInputName := "tree"
+	fileContextsInput := osbuild.NewPipelineTreeInputs(fileContextsInputName, p.SourcePipeline)
+	fileContextsPath := fmt.Sprintf("input://%s/etc/selinux/%s/contexts/files/file_contexts",
+		fileContextsInputName, p.OSCustomizations.SELinux)
+
+	for _, mnt := range extraMounts {
+		if mnt.Type == "org.osbuild.fat" {
+			continue
+		}
+		selinuxStage := osbuild.NewSELinuxStage(&osbuild.SELinuxStageOptions{
+			FileContexts: fileContextsPath,
+			Target:       fmt.Sprintf("mount://-%s/", mnt.Target),
+		})
+		selinuxStage.Devices = devices
+		selinuxStage.Mounts = mountsFor(mnt.Target)
+		selinuxStage.Inputs = fileContextsInput
+		stages = append(stages, selinuxStage)
+	}
+
+	return stages, nil
 }
 
 // XXX: copied from raw.go

@@ -1,0 +1,139 @@
+---
+# Throwaway end-to-end check for "manifest: label every bootc mount point
+# before bootc install" (not part of the PR). Builds a bootc disk whose
+# partition table puts /var and /var/home in btrfs subvolumes, once with the
+# stock image-builder container and once with this branch's image-builder
+# mounted over it, and compares the SELinux labels of the subvolume roots and
+# mount point directories.
+name: e2e subvolume labels
+on:
+  push:
+    branches:
+      - e2e-subvol-labels
+  workflow_dispatch:
+
+env:
+  IB_IMAGE: ghcr.io/osbuild/image-builder@sha256:2c452372e4aca25d4acadd78ed65c8677ffba43715df1b5d9915b1d69bce791e
+  TEST_REF: localhost/ib-subvol-test:latest
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build this branch's image-builder
+        run: |
+          CGO_ENABLED=0 go build \
+            -tags "containers_image_openpgp exclude_graphdriver_btrfs exclude_graphdriver_devicemapper" \
+            -o "${RUNNER_TEMP}/image-builder-patched" ./cmd/image-builder
+
+      - name: Free space and install tools
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get -qq update && sudo apt-get -qq install -y attr
+          df -h /
+
+      - name: Build the test bootc image
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ctx"
+          cd "${RUNNER_TEMP}/ctx"
+          cat > disk.yaml <<'EOF'
+          mount_configuration: "units"
+          partition_table:
+            type: "gpt"
+            partitions:
+              - size: "1 MiB"
+                bootable: true
+                type: "21686148-6449-6E6F-744E-656564454649"
+              - size: "512 MiB"
+                type: "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+                payload_type: "filesystem"
+                payload:
+                  type: "vfat"
+                  mountpoint: "/boot/efi"
+                  label: "EFI"
+                  fstab_options: "umask=0077,shortname=winnt"
+                  fstab_freq: 0
+                  fstab_passno: 2
+              - size: "8 GiB"
+                type: "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+                payload_type: "btrfs"
+                payload:
+                  subvolumes:
+                    - name: "root"
+                      mountpoint: "/"
+                    - name: "boot"
+                      mountpoint: "/boot"
+                    - name: "var"
+                      mountpoint: "/var"
+                    - name: "home"
+                      mountpoint: "/var/home"
+          EOF
+          printf 'FROM quay.io/fedora/fedora-bootc:45\nCOPY disk.yaml /usr/lib/image-builder/bootc/disk.yaml\n' > Containerfile
+          sudo podman build -q -t "${TEST_REF}" .
+
+      - name: Build the disk, stock and patched
+        run: |
+          for v in stock patched; do
+            mkdir -p "${RUNNER_TEMP}/out-${v}"
+            extra=()
+            [ "${v}" = patched ] && extra=(-v "${RUNNER_TEMP}/image-builder-patched:/usr/bin/image-builder:ro")
+            echo "::group::${v}"
+            sudo podman run --rm --privileged \
+              -v /var/lib/containers/storage:/var/lib/containers/storage \
+              -v "${RUNNER_TEMP}/out-${v}:/output" "${extra[@]}" \
+              "${IB_IMAGE}" build --bootc-ref="${TEST_REF}" --output-dir=/output \
+              --output-name=disk.raw raw
+            echo "::endgroup::"
+          done
+
+      - name: Compare labels
+        run: |
+          paths=(root root/boot root/var boot var var/home home)
+          labels() {
+            local loop part m
+            loop=$(sudo losetup -P --find --show -r "$1")
+            sleep 1
+            part=$(lsblk -lnpo NAME,FSTYPE "${loop}" | awk '$2 == "btrfs" { print $1 }')
+            m=$(mktemp -d)
+            sudo mount -o ro,subvolid=5 "${part}" "${m}"
+            for p in "${paths[@]}"; do
+              printf '%s=%s\n' "${p}" \
+                "$(sudo getfattr --absolute-names --only-values -n security.selinux "${m}/${p}" 2>/dev/null | tr -d '\0' || echo NONE)"
+            done
+            sudo umount "${m}"
+            sudo losetup -d "${loop}"
+          }
+          declare -A stock patched
+          while IFS='=' read -r p l; do stock[$p]=$l; done < <(labels "${RUNNER_TEMP}/out-stock/disk.raw")
+          while IFS='=' read -r p l; do patched[$p]=$l; done < <(labels "${RUNNER_TEMP}/out-patched/disk.raw")
+          {
+            echo "| path | stock | patched |"
+            echo "| --- | --- | --- |"
+            for p in "${paths[@]}"; do
+              echo "| \`${p}\` | \`${stock[$p]:-NONE}\` | \`${patched[$p]:-NONE}\` |"
+            done
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+          # root/var is the directory osbuild creates on the sysroot when it
+          # mounts /var; the change leaves it alone (unlabeled in stock too,
+          # and unused at runtime, where the deployment's /var is). Every
+          # other entry must be labeled in the patched image.
+          bad=0
+          for p in "${paths[@]}"; do
+            [ "${p}" = root/var ] && continue
+            case "${patched[$p]:-NONE}" in
+              NONE|*unlabeled_t*) echo "::error::${p} is not labeled in the patched image: ${patched[$p]:-NONE}"; bad=1 ;;
+            esac
+          done
+          # And the check has to see the bug: the stock image leaves the /var
+          # subvolume root unlabeled
+          case "${stock[var]:-NONE}" in
+            NONE|*unlabeled_t*) ;;
+            *) echo "::error::the stock image labels var (${stock[var]}); this check no longer shows the bug"; bad=1 ;;
+          esac
+          exit "${bad}"
